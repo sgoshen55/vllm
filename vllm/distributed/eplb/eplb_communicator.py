@@ -549,7 +549,7 @@ class NixlEplbCommunicator(EplbCommunicator):
 
         nixl_agent_config = nixl_utils.nixl_agent_config
         config = (
-            nixl_agent_config(capture_telemetry=False)
+            nixl_agent_config(capture_telemetry=False, num_threads=4)
             if nixl_agent_config is not None
             else None
         )
