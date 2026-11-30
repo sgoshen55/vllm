@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import random
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -9,6 +10,7 @@ import torch
 import torch.distributed
 
 import vllm.distributed.eplb.eplb_communicator as eplb_comm
+import vllm.distributed.eplb.rebalance_execute as rebalance_execute
 import vllm.utils.gpu_sync_debug as gsd
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.distributed.eplb.eplb_communicator import (
@@ -740,6 +742,110 @@ def test_rearrange_expert_weights_with_redundancy(
         num_local_experts,
         num_logical_experts,
         eplb_communicator,
+    )
+
+
+def _test_nixl_rearrange_waits_for_pending_buffer_copies(env, world_size) -> None:
+    set_env_vars_and_device(env)
+
+    vllm_config = VllmConfig()
+    vllm_config.parallel_config.tensor_parallel_size = world_size
+
+    with set_current_vllm_config(vllm_config):
+        ensure_model_parallel_initialized(
+            tensor_model_parallel_size=world_size, pipeline_model_parallel_size=1
+        )
+
+        ep_group_coordinator = get_tp_group()
+        ep_group = ep_group_coordinator.device_group
+        cpu_group = ep_group_coordinator.cpu_group
+        ep_rank = torch.distributed.get_rank()
+        accelerator_type = torch.accelerator.current_accelerator().type
+        device = torch.device(f"{accelerator_type}:{ep_rank}")
+
+        num_layers = 2
+        num_local_experts = 2
+        hidden_sizes = [32, 64]
+
+        # The two ranks swap all their experts in both layers, so every layer
+        # receives remote experts into the same expert_buffer rows.
+        old_indices = torch.tensor([[0, 1, 2, 3]] * num_layers, dtype=torch.long)
+        new_indices = torch.tensor([[2, 3, 0, 1]] * num_layers, dtype=torch.long)
+
+        expert_weights = create_expert_weights(
+            num_layers, num_local_experts, hidden_sizes, ep_rank, device, old_indices
+        )
+        expert_buffer = [torch.empty_like(w) for w in expert_weights[0]]
+        communicator = create_eplb_communicator_or_raise(
+            group_coordinator=ep_group_coordinator,
+            backend="nixl",
+            expert_weights=expert_weights,
+            expert_buffer=expert_buffer,
+        )
+        expert_buffer = communicator.owned_expert_buffer or expert_buffer
+
+        # Size a GPU workload that keeps the current stream busy for ~1s.
+        stall_input = torch.randn(4096, 4096, device=device)
+        torch.mm(stall_input, stall_input)  # warm up
+        torch.accelerator.current_stream().synchronize()
+        start = time.perf_counter()
+        torch.mm(stall_input, stall_input)
+        torch.accelerator.current_stream().synchronize()
+        num_stall_ops = int(1.0 / (time.perf_counter() - start)) + 1
+
+        real_move_from_buffer = rebalance_execute.move_from_buffer
+
+        def stalled_move_from_buffer(*args, **kwargs):
+            # Queue work ahead of the buffer -> weights copy without waiting
+            # for it, so the copy is still pending when the next layer starts.
+            for _ in range(num_stall_ops):
+                torch.mm(stall_input, stall_input)
+            real_move_from_buffer(*args, **kwargs)
+
+        rebalance_execute.move_from_buffer = stalled_move_from_buffer
+        try:
+            rearrange_expert_weights_inplace(
+                old_indices,
+                new_indices,
+                expert_weights,
+                expert_buffer,
+                ep_group,
+                communicator,
+            )
+        finally:
+            rebalance_execute.move_from_buffer = real_move_from_buffer
+
+    # Expected values depend on the layer, so layer 0 fails here if layer 1's
+    # READs overwrote expert_buffer before layer 0 was copied out of it.
+    local_ok = verify_expert_weights_after_shuffle(
+        expert_weights,
+        new_indices,
+        hidden_sizes,
+        ep_rank,
+        num_local_experts,
+    )
+    assert_verification_synced(
+        local_ok,
+        "NIXL READs overwrote expert_buffer before the previous layer was "
+        "copied out of it.",
+        cpu_group=cpu_group,
+    )
+
+
+def test_nixl_rearrange_waits_for_pending_buffer_copies():
+    """NIXL READs bypass device streams, so the next layer must not start
+    reading into expert_buffer while the previous layer's copy out of it is
+    still queued."""
+    world_size = 2
+    if not has_nixl():
+        pytest.skip("NIXL is not available")
+    if current_platform.is_xpu():
+        pytest.skip("NIXL does not support XPU")
+    if torch.accelerator.device_count() < world_size:
+        pytest.skip(f"Need at least {world_size} GPUs to run the test")
+    distributed_run(
+        _test_nixl_rearrange_waits_for_pending_buffer_copies,
+        world_size,
     )
 
 
